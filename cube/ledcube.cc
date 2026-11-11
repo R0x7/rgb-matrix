@@ -1331,6 +1331,239 @@ struct Rubik : Scene {
   }
 };
 
+// The 1992-97 Mazda badge ("eternal flame": a flame holding a sun, inside an
+// oval ring) as a chrome emblem spinning above a turntable inside the cube,
+// ray-marched for a viewer looking straight at the shared corner, like Orbs.
+//
+// The outline is traced from the logo in badge units (half-width = 1, y up)
+// and turned into a signed-distance table once. The solid is that outline
+// extruded with rounded edges, so the 3D distance needs one table lookup.
+struct Mazda : Scene {
+  static const int GW = 152, GH = 112;       // table size, centred on the badge
+  static constexpr float CELL = 0.015f;      // table cell, badge units
+  static constexpr float SIZE = 0.49f;       // badge half-width in cube units
+  static constexpr float THICK = 0.085f;     // half thickness, badge units
+  static constexpr float ROUND = 0.07f;      // edge rounding radius
+  float sdf[GH][GW];
+
+  typedef std::vector<std::pair<float, float>> Loop;
+
+  static bool inside(const Loop &flame, float x, float y) {
+    auto oval = [&](float cy, float rx, float ry) {
+      float a = x / rx, b = (y - cy) / ry;
+      return a * a + b * b < 1;
+    };
+    if (oval(0, 1, 0.7586f) && !oval(0.0711f, 0.8594f, 0.646f)) return true;   // the ring
+    if (x * x + (y - 0.1665f) * (y - 0.1665f) < 0.32f * 0.32f) return false;  // the sun
+    bool in = false;
+    for (size_t a = 0, b = flame.size() - 1; a < flame.size(); b = a++) {
+      float ax = flame[a].first, ay = flame[a].second, bx = flame[b].first, by = flame[b].second;
+      if ((ay > y) != (by > y) && x < bx + (ax - bx) * (y - by) / (ay - by)) in = !in;
+    }
+    return in;
+  }
+
+  Mazda() {
+    const float tau = 6.2831853f;
+    std::vector<Loop> loops(4);
+    for (int k = 0; k < 72; k++) {
+      float c = cosf(k * tau / 72), s = sinf(k * tau / 72);
+      loops[0].push_back({c, 0.7586f * s});                       // ring, outer edge
+      loops[1].push_back({0.8594f * c, 0.0711f + 0.646f * s});    // ring, inner edge (sits high)
+      loops[2].push_back({0.32f * c, 0.1665f + 0.32f * s});       // sun
+    }
+    // Flame, right half from the tip down: two Bezier curves meeting at the
+    // widest point, then a neck that runs into the bottom of the ring.
+    static const float bez[2][4][2] = {
+        {{0, 0.735f}, {0.025f, 0.735f}, {0.585f, 0.39f}, {0.585f, 0.08f}},
+        {{0.585f, 0.08f}, {0.585f, -0.23f}, {0.095f, -0.574f}, {0.095f, -0.574f}}};
+    Loop &flame = loops[3];
+    for (int c = 0; c < 2; c++)
+      for (int k = 0; k < 16; k++) {
+        float s = k / 16.0f, r = 1 - s;
+        float w[4] = {r * r * r, 3 * r * r * s, 3 * r * s * s, s * s * s};
+        flame.push_back({w[0] * bez[c][0][0] + w[1] * bez[c][1][0] + w[2] * bez[c][2][0] + w[3] * bez[c][3][0],
+                         w[0] * bez[c][0][1] + w[1] * bez[c][1][1] + w[2] * bez[c][2][1] + w[3] * bez[c][3][1]});
+      }
+    flame.push_back({0.095f, -0.574f});
+    flame.push_back({0.095f, -0.63f});
+    for (int k = (int)flame.size() - 1; k > 0; k--) flame.push_back({-flame[k].first, flame[k].second});
+
+    // Keep only the pieces of each loop that really are an edge of the badge
+    // (the flame's tip and neck disappear into the ring, and so on).
+    struct Seg { float x, y, dx, dy, inv; };
+    std::vector<Seg> segs;
+    for (const Loop &l : loops)
+      for (size_t a = 0, b = l.size() - 1; a < l.size(); b = a++) {
+        float dx = l[a].first - l[b].first, dy = l[a].second - l[b].second;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-6f) continue;
+        float mx = (l[a].first + l[b].first) / 2, my = (l[a].second + l[b].second) / 2;
+        float nx = -dy / len * 0.004f, ny = dx / len * 0.004f;
+        if (inside(flame, mx + nx, my + ny) != inside(flame, mx - nx, my - ny))
+          segs.push_back({l[b].first, l[b].second, dx, dy, 1 / (len * len)});
+      }
+    for (int j = 0; j < GH; j++)
+      for (int i = 0; i < GW / 2; i++) {  // the badge is mirror-symmetric
+        float x = (i + 0.5f - GW / 2) * CELL, y = (j + 0.5f - GH / 2) * CELL;
+        float best = 1e9f;
+        for (const Seg &s : segs) {
+          float h = clamp01(((x - s.x) * s.dx + (y - s.y) * s.dy) * s.inv);
+          float ex = x - s.x - h * s.dx, ey = y - s.y - h * s.dy;
+          best = std::min(best, ex * ex + ey * ey);
+        }
+        sdf[j][i] = sdf[j][GW - 1 - i] = inside(flame, x, y) ? -sqrtf(best) : sqrtf(best);
+      }
+  }
+
+  const char *name() const override { return "mazda"; }
+
+  // Signed distance to the outline (negative inside), bilinear from the table.
+  inline float outline(float u, float v) const {
+    float x = u * (1 / CELL) + (GW / 2 - 0.5f), y = v * (1 / CELL) + (GH / 2 - 0.5f);
+    x = x < 0 ? 0 : x > GW - 1.01f ? GW - 1.01f : x;
+    y = y < 0 ? 0 : y > GH - 1.01f ? GH - 1.01f : y;
+    int i = (int)x, j = (int)y;
+    float a = x - i, b = y - j;
+    const float *r0 = sdf[j] + i, *r1 = sdf[j + 1] + i;
+    float d0 = r0[0] + (r0[1] - r0[0]) * a, d1 = r1[0] + (r1[1] - r1[0]) * a;
+    return d0 + (d1 - d0) * b;
+  }
+  // Distance to the solid: the outline extruded along w, edges rounded off.
+  inline float solid(float u, float v, float w) const {
+    float a = outline(u, v) + ROUND, b = fabsf(w) - (THICK - ROUND);
+    float ap = a > 0 ? a : 0, bp = b > 0 ? b : 0;
+    return sqrtf(ap * ap + bp * bp) + std::min(std::max(a, b), 0.0f) - ROUND;
+  }
+
+  // What the chrome reflects: a dim blue sky with a white light overhead, warm
+  // ground, a white key light, a blue rim light, and firelight placed where
+  // the flat of the badge mirrors it at the viewer when it faces them.
+  static inline void environment(const float r[3], const float fire[3], float c[3]) {
+    if (r[2] > 0) {
+      float k = 0.35f + 0.65f * r[2], cap = clamp01((r[2] - 0.5f) * (1 / 0.35f));
+      cap = 0.9f * cap * cap * (3 - 2 * cap);
+      c[0] = 0.04f * k + cap; c[1] = 0.16f * k + cap; c[2] = 0.60f * k + cap;
+    } else {
+      float k = clamp01(-r[2] * 1.6f);
+      k = k * k * (3 - 2 * k);
+      c[0] = 0.03f + 0.25f * k; c[1] = 0.02f + 0.09f * k; c[2] = 0.03f - 0.01f * k;
+    }
+    float key = std::max(0.0f, r[0] * 0.462f - r[1] * 0.257f + r[2] * 0.849f);
+    key *= key; key *= key; key *= key; key *= key; key *= key;
+    float glow = std::max(0.0f, r[0] * fire[0] + r[1] * fire[1] + r[2] * fire[2]);
+    glow *= glow; glow *= glow;
+    float rim = std::max(0.0f, -r[0] * 0.935f + r[1] * 0.354f);
+    rim = rim * rim * rim;
+    c[0] = c[0] * (1 - glow) + 1.6f * key + 1.00f * glow;
+    c[1] = c[1] * (1 - glow) + 1.5f * key + 0.50f * glow + 0.22f * rim;
+    c[2] = c[2] * (1 - glow) + 1.4f * key + 0.03f * glow + 0.90f * rim;
+  }
+
+  void render(Frame &fr, double t, float) override {
+    // One turn every nine seconds, lingering whenever a face of the badge is
+    // towards the viewer and hurrying through the edge-on part.
+    float th = (float)fmod(t * 0.7, 6.283185307);
+    float ph = th - 0.3f * sinf(2 * th);
+    float cp = cosf(ph), sp = sinf(ph);
+    // Badge axes in cube space: U across it, A up it (the spin axis), W through
+    // it. The axis leans back 26 degrees, because the viewer looks down on the
+    // cube: upright, the badge would look squashed.
+    const float CT = 0.8988f, ST = 0.4384f, H = 0.70711f, K = 0.57735f;
+    const float A[3] = {-H * ST, -H * ST, CT};
+    const float W0[3] = {H * CT, H * CT, ST}, U0[3] = {-H, H, 0};  // when facing the viewer
+    float U[3], W[3], fire[3];
+    float mirror = 2 * K * (W0[0] + W0[1] + W0[2]);
+    for (int c = 0; c < 3; c++) {
+      W[c] = cp * W0[c] + sp * U0[c];
+      U[c] = cp * U0[c] - sp * W0[c];
+      fire[c] = mirror * W0[c] - K;
+    }
+    const float inv = 1 / SIZE;
+    const float dir[3] = {-K * (U[0] + U[1] + U[2]), -K * (A[0] + A[1] + A[2]),
+                          -K * (W[0] + W[1] + W[2])};        // the ray, in badge space
+    const float box[3] = {1.04f, 0.80f, THICK + 0.03f};      // box around the badge
+    const float EDGE = 0.022f;                               // about a pixel, for soft edges
+    const float OV = 1 / (0.7586f * 0.7586f), OW = 1 / (0.16f * 0.16f);  // for the shadow
+    float breathe = 0.85f + 0.15f * sinf((float)fmod(t * 0.9, 6.283185307));
+
+    FOR_PIXELS {
+      const float *o = P[f][j][i];
+      // Behind the badge: black walls, and on the floor a glowing turntable
+      // carrying the badge's shadow, lit from straight above.
+      float bg[3] = {0, 0, 0};
+      float m = o[2];
+      if (m <= o[0] && m <= o[1]) {
+        float fx = o[0] - m - 0.5f, fy = o[1] - m - 0.5f;
+        float rr = sqrtf(fx * fx + fy * fy);
+        float ring = (rr - 0.47f) * (1 / 0.014f);
+        float glow = 0.9f * breathe * expf(-ring * ring);
+        if (rr < 0.47f) {
+          // Stand a squashed ball in for the badge: the shadow is wherever the
+          // vertical line through this spot passes through it.
+          float u0 = (fx * U[0] + fy * U[1] - 0.5f * U[2]) * inv;
+          float v0 = (fx * A[0] + fy * A[1] - 0.5f * A[2]) * inv;
+          float w0 = (fx * W[0] + fy * W[1] - 0.5f * W[2]) * inv;
+          float s = -(u0 * U[2] + v0 * A[2] * OV + w0 * W[2] * OW) /
+                    (U[2] * U[2] + A[2] * A[2] * OV + W[2] * W[2] * OW);
+          float uu = u0 + s * U[2], vv = v0 + s * A[2], ww = w0 + s * W[2];
+          float sh = clamp01((uu * uu + vv * vv * OV + ww * ww * OW - 0.45f) * (1 / 0.7f));
+          sh = 0.2f + 0.8f * sh * sh * (3 - 2 * sh);
+          glow += (0.06f + 0.20f * (1 - rr * (1 / 0.47f))) * sh;
+        }
+        bg[1] = 0.32f * glow; bg[2] = glow;
+      }
+
+      float qx = (o[0] - 0.5f) * inv, qy = (o[1] - 0.5f) * inv, qz = (o[2] - 0.5f) * inv;
+      const float org[3] = {qx * U[0] + qy * U[1] + qz * U[2], qx * A[0] + qy * A[1] + qz * A[2],
+                            qx * W[0] + qy * W[1] + qz * W[2]};
+      // Clip the ray to the box; most rays miss it and are done here.
+      float t0 = 0, t1 = 1e9f;
+      bool miss = false;
+      for (int c = 0; c < 3 && !miss; c++) {
+        if (fabsf(dir[c]) < 1e-5f) { miss = fabsf(org[c]) > box[c]; continue; }
+        float a = (-box[c] - org[c]) / dir[c], b = (box[c] - org[c]) / dir[c];
+        if (a > b) std::swap(a, b);
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        miss = t0 >= t1;
+      }
+      float near = 1e9f, tn = 0;
+      if (!miss)
+        for (int k = 0; k < 28 && t0 < t1; k++) {
+          float d = solid(org[0] + dir[0] * t0, org[1] + dir[1] * t0, org[2] + dir[2] * t0);
+          if (d < near) { near = d; tn = t0; }
+          if (d < 0.003f) { near = 0; break; }
+          t0 += d;
+        }
+      if (near >= EDGE) {
+        fr.px[f][j][i] = {u8(bg[0]), u8(bg[1]), u8(bg[2])};
+        continue;
+      }
+
+      // Surface normal where the ray landed (or came closest, for the soft edge).
+      float hu = org[0] + dir[0] * tn, hv = org[1] + dir[1] * tn, hw = org[2] + dir[2] * tn;
+      float gu = outline(hu + CELL, hv) - outline(hu - CELL, hv);
+      float gv = outline(hu, hv + CELL) - outline(hu, hv - CELL);
+      float gl = sqrtf(gu * gu + gv * gv);
+      float a = std::max(0.0f, outline(hu, hv) + ROUND), b = std::max(0.0f, fabsf(hw) - (THICK - ROUND));
+      if (gl < 1e-6f) a = 0; else a /= gl;
+      float nu = a * gu, nv = a * gv, nw = hw < 0 ? -b : b;
+      float nl = sqrtf(nu * nu + nv * nv + nw * nw);
+      if (nl < 1e-6f) { nu = nv = 0; nw = hw < 0 ? -1 : 1; nl = 1; }
+      nu /= nl; nv /= nl; nw /= nl;
+      float n[3], r[3], c[3];
+      for (int k = 0; k < 3; k++) n[k] = nu * U[k] + nv * A[k] + nw * W[k];
+      float ndv = std::max(0.0f, (n[0] + n[1] + n[2]) * K);  // the viewer is towards (K,K,K)
+      for (int k = 0; k < 3; k++) r[k] = 2 * ndv * n[k] - K;
+      environment(r, fire, c);
+      float cov = 1 - near * (1 / EDGE);
+      fr.px[f][j][i] = {u8(bg[0] + (c[0] - bg[0]) * cov), u8(bg[1] + (c[1] - bg[1]) * cov),
+                        u8(bg[2] + (c[2] - bg[2]) * cov)};
+    }
+  }
+};
+
 static const char *weather_text(int code) {
   if (code == 0) return "CLEAR";
   if (code <= 2) return "P.CLOUDY";
@@ -1774,7 +2007,7 @@ int main(int argc, char **argv) {
   std::vector<Scene *> scenes = {new Plasma, new Ripples, new Lava, new Rain, new Life,
                                  new Warp, new Comets, new Fire, new Fireworks, new Vortex,
                                  new Kaleido, new Orbs, new Storm, new Tank,
-                                 new Tribar, new Lattice, new Metamorph, new Droste, new Rubik,
+                                 new Tribar, new Lattice, new Metamorph, new Droste, new Rubik, new Mazda,
                                  new Clock, new StatsScene, new Visualizer,
                                  new Identify, new Calibrate};
   auto find = [&](const std::string &n) -> Scene * {
@@ -1861,7 +2094,7 @@ int main(int argc, char **argv) {
                          "clock,plasma,stats,fire,clock,ripples,stats,vortex,clock,lava,stats,fireworks,"
                          "clock,rain,stats,orbs,clock,life,stats,kaleido,clock,warp,stats,storm,"
                          "clock,comets,stats,tank,clock,tribar,stats,lattice,"
-                         "clock,metamorph,stats,droste,clock,rubik");
+                         "clock,metamorph,stats,droste,clock,rubik,stats,mazda");
     size_t a = 0;
     while (a <= pl.size()) {
       size_t b = pl.find(',', a);

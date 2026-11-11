@@ -24,6 +24,8 @@ Auto mode rotates through a playlist and cross-fades between scenes:
   interlocking creatures and back, and tiles spiralling into the corner as they shrink.
 - **`rubik`** the cube as a Rubik's cube: starts from a random scramble, makes one turn per beat at
   90 bpm, and hands over to the next scene once it is solved.
+- **`mazda`** the 1992-97 Mazda "eternal flame" badge as a chrome emblem, spinning above a
+  turntable inside the cube.
 - **`clock`** hours on the left face, minutes on the right, date and weather on top.
 - **`stats`** this PC's CPU / GPU / RAM / network. Only in rotation while the sender is running.
 - **`visualizer`** takes over whenever the PC is playing sound, and hands back when it stops.
