@@ -1232,7 +1232,7 @@ struct Droste : Scene {
 // Coordinates are in sticker units, -1.5..1.5; visible faces are the + ones.
 struct Rubik : Scene {
   static constexpr float BPM = 90;
-  enum { MOVES = 24, LEAD = 2, HOLD = 2 };  // beats before the first turn / shown solved
+  enum { MOVES = 24, LEAD = 2, HOLD = 3 };  // beats before the first turn / shown solved (2 s)
   struct Move { int a, layer, dir; };       // axis, -1/+1 layer, quarter-turn direction
   struct State {
     uint8_t st[6][3][3];  // [axis*2 + positive side][u cell][v cell], u/v = next two axes
@@ -1293,7 +1293,7 @@ struct Rubik : Scene {
   }
   void render(Frame &fr, double, float dt) override {
     beat += dt * BPM / 60;
-    if (beat >= LEAD + MOVES + 3 * HOLD) enter();  // pinned: go again
+    if (beat >= LEAD + MOVES + 2 * HOLD) enter();  // pinned: go again, after the fade-out is over
     int k = std::min((int)MOVES, std::max(0, (int)beat - LEAD));
     for (; applied < k; applied++) cube.turn(sol[applied]);
     if (applied == MOVES && !cube.solved()) fprintf(stderr, "ledcube: rubik did not solve\n");
