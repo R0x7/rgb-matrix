@@ -311,6 +311,8 @@ struct Scene {
   virtual void enter() {}
   virtual void render(Frame &fr, double t, float dt) = 0;
   virtual bool raw() const { return false; }  // bypass the face mapping
+  // Auto mode moves on when this says so; by default when the scene's time is up.
+  virtual bool done(double elapsed, double dur) const { return elapsed > dur; }
 };
 
 #define FOR_PIXELS \
@@ -1224,6 +1226,111 @@ struct Droste : Scene {
   }
 };
 
+// The cube as a Rubik's cube: starts from a random scramble and makes one turn
+// per beat until it is solved. Turning layers slide round the cube's surface
+// (and spin in place on the face they belong to), since the panels cannot bulge.
+// Coordinates are in sticker units, -1.5..1.5; visible faces are the + ones.
+struct Rubik : Scene {
+  static constexpr float BPM = 90;
+  enum { MOVES = 24, LEAD = 2, HOLD = 2 };  // beats before the first turn / shown solved
+  struct Move { int a, layer, dir; };       // axis, -1/+1 layer, quarter-turn direction
+  struct State {
+    uint8_t st[6][3][3];  // [axis*2 + positive side][u cell][v cell], u/v = next two axes
+    // x: sticker position doubled, so the face coordinate is +-3 and the others -2/0/2
+    uint8_t &at(const int x[3]) {
+      int a = abs(x[0]) == 3 ? 0 : abs(x[1]) == 3 ? 1 : 2;
+      return st[a * 2 + (x[a] > 0)][x[(a + 1) % 3] / 2 + 1][x[(a + 2) % 3] / 2 + 1];
+    }
+    void turn(Move m) {
+      State old = *this;
+      int u = (m.a + 1) % 3, v = (m.a + 2) % 3;
+      for (int a = 0; a < 3; a++)
+        for (int sg = -1; sg <= 1; sg += 2)
+          for (int cu = -1; cu <= 1; cu++)
+            for (int cv = -1; cv <= 1; cv++) {
+              int x[3], src[3];
+              x[a] = 3 * sg; x[(a + 1) % 3] = 2 * cu; x[(a + 2) % 3] = 2 * cv;
+              if ((x[m.a] > 0) - (x[m.a] < 0) != m.layer) continue;
+              memcpy(src, x, sizeof(src));
+              src[u] = m.dir * x[v];
+              src[v] = -m.dir * x[u];
+              at(x) = old.at(src);
+            }
+    }
+    bool solved() const {
+      for (int f = 0; f < 6; f++)
+        for (int k = 0; k < 9; k++) if (st[f][k / 3][k % 3] != f) return false;
+      return true;
+    }
+  } cube;
+  Move sol[MOVES];
+  int applied = 0;
+  float beat = 0;
+
+  const char *name() const override { return "rubik"; }
+  bool done(double, double) const override { return beat >= LEAD + MOVES + HOLD; }
+  void enter() override {
+    for (int f = 0; f < 6; f++) memset(cube.st[f], f, 9);
+    for (int k = MOVES - 1; k >= 0; k--) {  // scramble; the solution is it backwards
+      Move m;
+      do m = {(int)(rnd() % 3), (rnd() & 1) ? 1 : -1, (rnd() & 1) ? 1 : -1};
+      while (k < MOVES - 1 && m.a == sol[k + 1].a && m.layer == sol[k + 1].layer);
+      cube.turn({m.a, m.layer, -m.dir});
+      sol[k] = m;
+    }
+    applied = 0;
+    beat = 0;
+  }
+  RGB sticker(int a, bool pos, float qu, float qv) {
+    static const RGB col[6] = {{0, 50, 255}, {0, 170, 0},      // x-: blue, x+ (left): green
+                               {255, 80, 0}, {210, 0, 0},      // y-: orange, y+ (right): red
+                               {255, 200, 0}, {210, 210, 210}};  // z-: yellow, z+ (top): white
+    float fu = qu + 1.5f, fv = qv + 1.5f;
+    int cu = std::min(2, std::max(0, (int)fu)), cv = std::min(2, std::max(0, (int)fv));
+    const float g = 0.035f;  // black gap round each sticker
+    if (fu - cu < g || fu - cu > 1 - g || fv - cv < g || fv - cv > 1 - g) return {0, 0, 0};
+    return col[cube.st[a * 2 + pos][cu][cv]];
+  }
+  void render(Frame &fr, double, float dt) override {
+    beat += dt * BPM / 60;
+    if (beat >= LEAD + MOVES + 3 * HOLD) enter();  // pinned: go again
+    int k = std::min((int)MOVES, std::max(0, (int)beat - LEAD));
+    for (; applied < k; applied++) cube.turn(sol[applied]);
+    if (applied == MOVES && !cube.solved()) fprintf(stderr, "ledcube: rubik did not solve\n");
+    Move m = {0, 0, 0};  // layer 0 = nothing turning
+    float ang = 0;
+    if (beat >= LEAD && k < MOVES) {
+      m = sol[k];
+      float e = std::min(1.0f, (beat - floorf(beat)) / 0.6f);  // turn, then rest on the beat
+      ang = m.dir * 1.5707963f * e * e * (3 - 2 * e);
+    }
+    int u = (m.a + 1) % 3, v = (m.a + 2) % 3;
+    float cs = cosf(ang), sn = sinf(ang);
+    static const int face_axis[3] = {2, 0, 1};  // TOP, LEFT, RIGHT
+    FOR_PIXELS {
+      float q[3] = {P[f][j][i][0] * 3 - 1.5f, P[f][j][i][1] * 3 - 1.5f, P[f][j][i][2] * 3 - 1.5f};
+      int a = face_axis[f];
+      bool pos = true;
+      if (m.layer && (q[m.a] > 0.5f) - (q[m.a] < -0.5f) == m.layer) {
+        if (a == m.a) {  // the turning face itself: rotate back to where this pixel came from
+          float qu = q[u] * cs + q[v] * sn, qv = -q[u] * sn + q[v] * cs;
+          if (fabsf(qu) > 1.5f || fabsf(qv) > 1.5f) { fr.px[f][j][i] = {0, 0, 0}; continue; }
+          q[u] = qu; q[v] = qv;
+        } else {  // side band: slide along the 12-sticker loop round the axis
+          float s = (a == u ? q[v] + 1.5f : 4.5f - q[u]) - ang * 3 / 1.5707963f;
+          s = fmodf(s + 24, 12);
+          int side = std::min(3, (int)(s / 3));
+          float w = s - 3 * side - 1.5f;
+          a = side % 2 ? v : u;
+          pos = side < 2;
+          q[a == u ? v : u] = side == 0 || side == 3 ? w : -w;
+        }
+      }
+      fr.px[f][j][i] = sticker(a, pos, q[(a + 1) % 3], q[(a + 2) % 3]);
+    }
+  }
+};
+
 static const char *weather_text(int code) {
   if (code == 0) return "CLEAR";
   if (code <= 2) return "P.CLOUDY";
@@ -1667,7 +1774,7 @@ int main(int argc, char **argv) {
   std::vector<Scene *> scenes = {new Plasma, new Ripples, new Lava, new Rain, new Life,
                                  new Warp, new Comets, new Fire, new Fireworks, new Vortex,
                                  new Kaleido, new Orbs, new Storm, new Tank,
-                                 new Tribar, new Lattice, new Metamorph, new Droste,
+                                 new Tribar, new Lattice, new Metamorph, new Droste, new Rubik,
                                  new Clock, new StatsScene, new Visualizer,
                                  new Identify, new Calibrate};
   auto find = [&](const std::string &n) -> Scene * {
@@ -1754,7 +1861,7 @@ int main(int argc, char **argv) {
                          "clock,plasma,stats,fire,clock,ripples,stats,vortex,clock,lava,stats,fireworks,"
                          "clock,rain,stats,orbs,clock,life,stats,kaleido,clock,warp,stats,storm,"
                          "clock,comets,stats,tank,clock,tribar,stats,lattice,"
-                         "clock,metamorph,stats,droste");
+                         "clock,metamorph,stats,droste,clock,rubik");
     size_t a = 0;
     while (a <= pl.size()) {
       size_t b = pl.find(',', a);
@@ -1856,7 +1963,7 @@ int main(int argc, char **argv) {
         double dur = cfgd("ambient_seconds", 60);
         if (cur && !strcmp(cur->name(), "clock")) dur = cfgd("clock_seconds", 25);
         if (cur && !strcmp(cur->name(), "stats")) dur = cfgd("stats_seconds", 20);
-        if (!cur || !strcmp(cur->name(), "visualizer") || t - scene_start > dur) advance(t);
+        if (!cur || !strcmp(cur->name(), "visualizer") || cur->done(t - scene_start, dur)) advance(t);
       }
     }
 
