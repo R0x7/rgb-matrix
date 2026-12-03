@@ -28,6 +28,9 @@ Auto mode rotates through a playlist and cross-fades between scenes:
   turntable inside the cube.
 - **`clock`** hours on the left face, minutes on the right, date and weather on top.
 - **`stats`** this PC's CPU / GPU / RAM / network. Only in rotation while the sender is running.
+- **`pihole`** Pi-hole stats, with the top face as the hole: every particle is a DNS query, blocked
+  ones spiral in, the rest flow round it and down the sides behind the numbers (% blocked,
+  queries, clients, list size). Only in rotation while the Pi-hole answers.
 - **`visualizer`** takes over whenever the PC is playing sound, and hands back when it stops.
 
 ## Pi setup (once)
@@ -73,7 +76,8 @@ leaves the PC.
 ## Config
 
 Everything is in `cube/ledcube.conf`: brightness, night dimming, playlist and timings, 12/24h,
-and `latitude` / `longitude` for the weather (from open-meteo.com; blank = no weather).
+and `latitude` / `longitude` for the weather (from open-meteo.com; blank = no weather), and `pihole_url` (Pi-hole v6). Keys in an optional
+`cube/ledcube.conf.local` override it; that file is not in git, so the Pi-hole password goes there.
 
 ## Preview without the panels
 

@@ -258,9 +258,15 @@ struct Weather {
   bool is_day = true;
 };
 
+struct Pihole {
+  float total = 0, blocked = 0, pct = 0, qps = 0, clients = 0, domains = 0;
+  double stamp = -1e9;
+};
+
 struct Shared {
   std::mutex mu;
   Stats stats;
+  Pihole pihole;
   float bands[NBANDS] = {0};
   double audio_stamp = -1e9;
   Weather weather;
@@ -272,10 +278,14 @@ static std::string conf_path = "ledcube.conf";
 
 static void load_config() {
   std::map<std::string, std::string> c;
-  FILE *fp = fopen(conf_path.c_str(), "r");
-  if (!fp) {
-    fprintf(stderr, "ledcube: cannot read %s, using defaults\n", conf_path.c_str());
-  } else {
+  // "<conf>.local" is read second and wins: it holds secrets that stay out of git.
+  for (const std::string &path : {conf_path, conf_path + ".local"}) {
+    FILE *fp = fopen(path.c_str(), "r");
+    if (!fp) {
+      if (path == conf_path)
+        fprintf(stderr, "ledcube: cannot read %s, using defaults\n", path.c_str());
+      continue;
+    }
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
       char *hash = strchr(line, '#');
@@ -1691,6 +1701,15 @@ static RGB load_color(float pct) {
   return hsv(0.36f * (1.0f - clamp01(pct / 100.0f)), 1.0f, 1.0f);
 }
 
+static void big_percent(Frame &fr, int f, float v, RGB c) {
+  int n = (int)lroundf(v), x = 4;
+  n = std::max(0, std::min(100, n));
+  if (n >= 100) seg7(fr, f, x, 13, 13, 24, 3, 1, c);
+  if (n >= 10) seg7(fr, f, x + 16, 13, 13, 24, 3, (n / 10) % 10, c);
+  seg7(fr, f, x + 32, 13, 13, 24, 3, n % 10, c);
+  text(&fr, f, font_med, x + 48, 27, c, "%");
+}
+
 struct StatsScene : Scene {
   const char *name() const override { return "stats"; }
   static void panel(Frame &fr, int f, const char *label, float v, const float *hist,
@@ -1698,12 +1717,7 @@ struct StatsScene : Scene {
     RGB c = load_color(v);
     text(&fr, f, font_med, 2, 1, {150, 160, 180}, label);
     if (extra) text(&fr, f, font_med, N - 1 - text_width(font_med, extra), 1, {150, 160, 180}, extra);
-    int n = (int)lroundf(v), x = 4;
-    n = std::max(0, std::min(100, n));
-    if (n >= 100) seg7(fr, f, x, 13, 13, 24, 3, 1, c);
-    if (n >= 10) seg7(fr, f, x + 16, 13, 13, 24, 3, (n / 10) % 10, c);
-    seg7(fr, f, x + 32, 13, 13, 24, 3, n % 10, c);
-    text(&fr, f, font_med, x + 48, 27, c, "%");
+    big_percent(fr, f, v, c);
     for (int i = 0; i < N; i++) {
       int h = (int)(clamp01(hist[i] / 100.0f) * 23) + 1;
       RGB hc = load_color(hist[i]);
@@ -1738,6 +1752,128 @@ struct StatsScene : Scene {
         fr.rect(TOP, x0 + k * bw, N - h, bw > 2 ? bw - 1 : bw, h, load_color(s.cores[k]));
       }
     }
+  }
+};
+
+// Pi-hole as a literal hole in the top face. Every particle is a DNS query:
+// blocked ones (red) spiral into the hole, the rest flow round it, over the
+// edge and down the sides behind the numbers. The particle rate follows the
+// real query rate and the red share is the real blocked share.
+struct PiholeScene : Scene {
+  // allowed: u = lane across the top, w = distance along it, v = speed
+  // blocked: u = radius from the hole, w = angle
+  struct Part { bool blocked, right; float u, w, v, hue; };
+  std::vector<Part> parts;
+  float buf[3][N][N][3];  // linear trail light, decays every frame (as in Comets)
+  float spawn = 0, flash = 0;
+  const char *name() const override { return "pihole"; }
+  void enter() override {
+    memset(buf, 0, sizeof(buf));
+    parts.clear();
+    spawn = flash = 0;
+  }
+  static const char *count(char *b, size_t n, float v) {
+    snprintf(b, n, v < 1e6f ? "%.0f" : "%.2fM", v < 1e6f ? v : v / 1e6f);
+    return b;
+  }
+  void render(Frame &fr, double t, float dt) override {
+    Pihole s;
+    {
+      std::lock_guard<std::mutex> lk(G.mu);
+      s = G.pihole;
+    }
+    const float C = 31.5f, HOLE = 8, AVOID = 13;
+    // A trickle even when the network is idle, so the scene never looks dead.
+    for (spawn += dt * std::min(80.0f, std::max(1.5f, s.qps * 8)); spawn >= 1; spawn -= 1) {
+      if (parts.size() >= 400) continue;
+      Part p;
+      p.blocked = frand() * 100 < s.pct;
+      p.right = rnd() & 1;
+      if (p.blocked) { p.u = 46; p.w = frand() * 6.2831853f; p.v = 70; p.hue = frand() * 0.06f; }
+      else { p.u = frand() * N; p.w = -1; p.v = 22 + frand() * 20; p.hue = 0.36f + frand() * 0.14f; }
+      parts.push_back(p);
+    }
+
+    float keep = expf(-5.0f * dt);
+    FOR_PIXELS {
+      float *p = buf[f][j][i];
+      p[0] *= keep; p[1] *= keep; p[2] *= keep;
+    }
+    for (size_t k = 0; k < parts.size();) {
+      Part &p = parts[k];
+      RGB col = hsv(p.hue, 1.0f, 1.0f);
+      int steps = (int)(p.v * dt) + 1;  // at most a pixel per step, so trails have no gaps
+      float d = dt / steps;
+      bool dead = false;
+      for (int st = 0; st < steps && !dead; st++) {
+        float x, y;
+        if (p.blocked) {
+          p.u -= (7 + 90 / (p.u + 4)) * d;
+          p.w += 70 / (p.u + 4) * d;
+          x = C + p.u * cosf(p.w);
+          y = C + p.u * sinf(p.w);
+          dead = p.u < HOLE;
+          if (dead) flash = std::min(1.0f, flash + 0.5f);
+          if (x < 0 || x >= N || y < 0 || y >= N) continue;  // the spiral lives on the top face only
+        } else {
+          if (p.w > N) p.v += 90 * d;  // over the edge: fall
+          p.w += p.v * d;
+          float du = p.u - C, dw = p.w - C;
+          float push = fabsf(dw) < AVOID ? std::max(0.0f, sqrtf(AVOID * AVOID - dw * dw) - fabsf(du)) : 0;
+          x = p.u + (du < 0 ? -push : push);  // slide round the hole
+          y = p.w;
+          dead = p.w >= 2 * N;
+          if (p.right) std::swap(x, y);
+        }
+        int f2, i2, j2;
+        if (dead || !neighbor(TOP, (int)floorf(x), (int)floorf(y), f2, i2, j2)) continue;
+        float *q = buf[f2][j2][i2];
+        q[0] = std::min(1.0f, q[0] + col.r / 255.0f);
+        q[1] = std::min(1.0f, q[1] + col.g / 255.0f);
+        q[2] = std::min(1.0f, q[2] + col.b / 255.0f);
+      }
+      if (dead) { parts[k] = parts.back(); parts.pop_back(); }
+      else k++;
+    }
+    FOR_PIXELS {
+      const float *p = buf[f][j][i];
+      float k = f == TOP ? 1.0f : 0.5f;  // dimmer behind the text
+      fr.px[f][j][i] = {u8(p[0] * k), u8(p[1] * k), u8(p[2] * k)};
+    }
+
+    // The hole: black disc, a red rim that flares when it swallows a query, and a pi.
+    flash *= expf(-4.0f * dt);
+    float tt = (float)fmod(t, 1.5707963);
+    for (int j = 16; j < 48; j++)
+      for (int i = 16; i < 48; i++) {
+        float dx = i - C, dy = j - C, r = sqrtf(dx * dx + dy * dy);
+        if (r < HOLE) fr.px[TOP][j][i] = {0, 0, 0};
+        else if (r < HOLE + 6) {
+          float g = 1 - (r - HOLE) / 6;
+          g *= g * (0.35f + 0.65f * flash) * (0.7f + 0.3f * sinf(atan2f(dy, dx) * 3 - tt * 4 + r));
+          fr.add(TOP, i, j, scale({255, 40, 20}, g));
+        }
+      }
+    RGB pi = scale({255, 60, 40}, 0.45f + flash);
+    fr.rect(TOP, 27, 28, 10, 2, pi);
+    fr.rect(TOP, 29, 30, 2, 7, pi);
+    fr.rect(TOP, 34, 30, 2, 7, pi);
+
+    char b[32];
+    const RGB dim = {150, 160, 180};
+    text(&fr, LEFT, font_med, 2, 1, dim, "BLOCKED");
+    big_percent(fr, LEFT, s.pct, {255, 70, 40});
+    text_centered(&fr, LEFT, font_med, 42, {255, 255, 255}, count(b, sizeof(b), s.blocked));
+    text_centered(&fr, LEFT, font_small, 55, dim, "LAST 24H");
+    text(&fr, RIGHT, font_med, 2, 1, dim, "QUERIES");
+    text_centered(&fr, RIGHT, font_big, 12, {60, 255, 150}, count(b, sizeof(b), s.total));
+    snprintf(b, sizeof(b), "%.1f PER SEC", s.qps);
+    text_centered(&fr, RIGHT, font_small, 37, dim, b);
+    snprintf(b, sizeof(b), "%.0f CLIENTS", s.clients);
+    text_centered(&fr, RIGHT, font_small, 46, dim, b);
+    char c2[16];
+    snprintf(b, sizeof(b), "LIST %s", count(c2, sizeof(c2), s.domains));
+    text_centered(&fr, RIGHT, font_small, 55, dim, b);
   }
 };
 
@@ -1887,6 +2023,75 @@ static void net_thread() {
   }
 }
 
+static std::string run(const char *cmd) {
+  std::string out;
+  FILE *p = popen(cmd, "r");
+  if (!p) return out;
+  char buf[512];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
+  pclose(p);
+  return out;
+}
+
+// Reads /api/stats/summary of Pi-hole v6 (compact or pretty-printed).
+static bool parse_pihole(const std::string &out, Pihole &p) {
+  size_t q = out.find("\"queries\""), c = out.find("\"clients\"");
+  if (q == std::string::npos || c == std::string::npos) return false;
+  auto num = [&](const char *key, size_t from, float &v) {
+    size_t k = out.find(key, from);
+    if (k == std::string::npos || (k = out.find(':', k)) == std::string::npos) return false;
+    v = (float)atof(out.c_str() + k + 1);
+    return true;
+  };
+  return num("\"total\"", q, p.total) && num("\"blocked\"", q, p.blocked) &&
+         num("\"percent_blocked\"", q, p.pct) && num("\"frequency\"", q, p.qps) &&
+         num("\"active\"", c, p.clients) && num("\"domains_being_blocked\"", 0, p.domains);
+}
+
+// These strings go inside single quotes on a curl command line and into JSON.
+static bool quote_safe(const std::string &s) {
+  return s.find_first_of("'\"\\") == std::string::npos;
+}
+
+static bool fetch_pihole() {
+  static std::string sid;  // session, kept between polls so we log in once, not every time
+  std::string url = cfg("pihole_url", ""), pw = cfg("pihole_password", "");
+  while (!url.empty() && url.back() == '/') url.pop_back();
+  if (url.empty() || !quote_safe(url) || !quote_safe(pw)) return false;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    Pihole p;
+    if (parse_pihole(run(("curl -s -m 5 -H 'X-FTL-SID: " + sid + "' '" + url +
+                          "/api/stats/summary'").c_str()), p)) {
+      p.stamp = now_seconds();
+      std::lock_guard<std::mutex> lk(G.mu);
+      G.pihole = p;
+      return true;
+    }
+    if (attempt || pw.empty()) break;
+    std::string out = run(("curl -s -m 5 -H 'Content-Type: application/json' -d '{\"password\":\"" +
+                           pw + "\"}' '" + url + "/api/auth'").c_str());
+    sid.clear();
+    size_t k = out.find("\"sid\"");
+    if (k != std::string::npos && (k = out.find_first_of("\"n", k + 5)) != std::string::npos &&
+        out[k] == '"') {  // "sid":null when the login failed
+      size_t e = out.find('"', k + 1);
+      if (e != std::string::npos) sid = out.substr(k + 1, e - k - 1);
+    }
+    if (sid.empty() || !quote_safe(sid)) { sid.clear(); break; }
+  }
+  return false;
+}
+
+static void pihole_thread() {
+  double next = 0;
+  while (!g_quit) {
+    // Back off when it fails, so a wrong password does not trip Pi-hole's login rate limit.
+    if (now_seconds() >= next) next = now_seconds() + (fetch_pihole() ? 10 : 60);
+    usleep(500 * 1000);
+  }
+}
+
 static void fetch_weather() {
   std::string lat = cfg("latitude", ""), lon = cfg("longitude", "");
   if (lat.empty() || lon.empty()) {
@@ -1900,13 +2105,7 @@ static void fetch_weather() {
            "curl -s -m 15 'https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f"
            "&current=temperature_2m,weather_code,is_day&temperature_unit=%s'",
            atof(lat.c_str()), atof(lon.c_str()), metric ? "celsius" : "fahrenheit");
-  FILE *p = popen(cmd, "r");
-  if (!p) return;
-  std::string out;
-  char buf[512];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
-  pclose(p);
+  std::string out = run(cmd);
   size_t cur = out.find("\"current\":");
   if (cur == std::string::npos) return;
   auto num = [&](const char *key, double &v) {
@@ -2008,7 +2207,7 @@ int main(int argc, char **argv) {
                                  new Warp, new Comets, new Fire, new Fireworks, new Vortex,
                                  new Kaleido, new Orbs, new Storm, new Tank,
                                  new Tribar, new Lattice, new Metamorph, new Droste, new Rubik, new Mazda,
-                                 new Clock, new StatsScene, new Visualizer,
+                                 new Clock, new StatsScene, new PiholeScene, new Visualizer,
                                  new Identify, new Calibrate};
   auto find = [&](const std::string &n) -> Scene * {
     for (Scene *s : scenes) if (n == s->name()) return s;
@@ -2021,6 +2220,16 @@ int main(int argc, char **argv) {
     Scene *s = find(start_scene ? start_scene : "plasma");
     if (!s) { fprintf(stderr, "unknown scene\n"); return 1; }
     G.weather = {true, 54, 61, true};
+    // Sample from the Pi-hole API docs; doubles as the self-check for the parser.
+    bool ok = parse_pihole("{\"queries\": {\"total\": 7497, \"blocked\": 3465, \"percent_blocked\": 46.2,\n"
+                           "\"unique_domains\": 445, \"frequency\":1.1, \"status\": {\"GRAVITY\": 72}},\n"
+                           "\"clients\": {\"active\": 10, \"total\": 22},\n"
+                           "\"gravity\": {\"domains_being_blocked\": 104756}}", G.pihole);
+    if (!ok || G.pihole.total != 7497 || G.pihole.blocked != 3465 || G.pihole.clients != 10 ||
+        G.pihole.domains != 104756) {
+      fprintf(stderr, "pihole parser self-check failed\n");
+      return 1;
+    }
     s->enter();
     for (int k = 0; k < dump_frames; k++) {
       double t = k * 0.025;
@@ -2083,7 +2292,7 @@ int main(int argc, char **argv) {
   if (bind(g_sock, (sockaddr *)&addr, sizeof(addr)) < 0) perror("ledcube: bind");
   struct timeval tv = {1, 0};
   setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  std::thread net(net_thread), wx(weather_thread);
+  std::thread net(net_thread), wx(weather_thread), ph(pihole_thread);
 
   // Auto mode rotates through this list; stats is skipped while the PC is
   // silent, and music takes over with the visualizer.
@@ -2093,8 +2302,8 @@ int main(int argc, char **argv) {
     std::string pl = cfg("playlist",
                          "clock,plasma,stats,fire,clock,ripples,stats,vortex,clock,lava,stats,fireworks,"
                          "clock,rain,stats,orbs,clock,life,stats,kaleido,clock,warp,stats,storm,"
-                         "clock,comets,stats,tank,clock,tribar,stats,lattice,"
-                         "clock,metamorph,stats,droste,clock,rubik,stats,mazda");
+                         "clock,comets,stats,tank,clock,tribar,stats,lattice,pihole,"
+                         "clock,metamorph,stats,droste,clock,rubik,stats,mazda,pihole");
     size_t a = 0;
     while (a <= pl.size()) {
       size_t b = pl.find(',', a);
@@ -2131,6 +2340,7 @@ int main(int argc, char **argv) {
       pl_index = (pl_index + 1) % (int)playlist.size();
       const std::string &n = playlist[pl_index];
       if (n == "stats" && !stats_live) continue;
+      if (n == "pihole" && now_seconds() - G.pihole.stamp > 90) continue;
       if (cur && n == cur->name() && playlist.size() > 1) continue;
       switch_to(find(n), t);
       return;
@@ -2178,11 +2388,11 @@ int main(int argc, char **argv) {
       for (Scene *s : scenes) names += std::string(s->name()) + " ";
       double ns = now_seconds();
       snprintf(reply, sizeof(reply),
-               "%sscene=%s mode=%s power=%s brightness=%d fps=%.0f refresh=%.0fHz stats=%s audio=%s weather=%s\nscenes: %s",
+               "%sscene=%s mode=%s power=%s brightness=%d fps=%.0f refresh=%.0fHz stats=%s audio=%s weather=%s pihole=%s\nscenes: %s",
                err.c_str(), cur ? cur->name() : "-", autom ? "auto" : "pinned", on ? "on" : "off",
                brightness, fps, refresh_hz, ns - G.stats.stamp < 6 ? "live" : "none",
                ns - G.audio_stamp < 3 ? "live" : "none", G.weather.valid ? "ok" : "none",
-               names.c_str());
+               ns - G.pihole.stamp < 90 ? "ok" : "none", names.c_str());
       sendto(g_sock, reply, strlen(reply), 0, (sockaddr *)&c.second, sizeof(c.second));
     }
 
@@ -2196,6 +2406,7 @@ int main(int argc, char **argv) {
         double dur = cfgd("ambient_seconds", 60);
         if (cur && !strcmp(cur->name(), "clock")) dur = cfgd("clock_seconds", 25);
         if (cur && !strcmp(cur->name(), "stats")) dur = cfgd("stats_seconds", 20);
+        if (cur && !strcmp(cur->name(), "pihole")) dur = cfgd("pihole_seconds", 30);
         if (!cur || !strcmp(cur->name(), "visualizer") || cur->done(t - scene_start, dur)) advance(t);
       }
     }
@@ -2250,6 +2461,7 @@ int main(int argc, char **argv) {
 
   net.join();
   wx.join();
+  ph.join();
   matrix->Clear();
   delete matrix;
   return 0;

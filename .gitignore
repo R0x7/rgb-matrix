@@ -1,4 +1,5 @@
 cube/ledcube
 pc/*.exe
 *.ppm
+*.local
 pc/*.log
