@@ -44,6 +44,10 @@ sudo reboot
 `setup.sh` lists exactly what it changes at the top of the file. After that, deploy changes from
 WSL with `bash cube/deploy.sh` (or `--conf` for config only).
 
+Pushes to `main` on GitHub deploy themselves: a cron job on the Pi runs `cube/autodeploy.sh` every
+minute, which pulls `main` when it moves and runs `cube/install.sh`. Log: `~/autodeploy.log` on the
+Pi. The crontab line to install it is at the top of `autodeploy.sh`.
+
 ### Telling it which panel is which
 
 `pc\cubectl.ps1 scene=identify` shows each panel's chain number and an arrow at that panel's own

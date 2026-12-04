@@ -17,11 +17,4 @@ EOF"
 fi
 
 rsync -a --exclude ledcube --exclude '*.exe' "$HERE/" "$PI:rgb-matrix/cube/"
-ssh "$PI" 'set -e
-  make -s -C ~/rgb-matrix/cube
-  [ -d /opt/ledcube ] || { echo "built, but /opt/ledcube is missing: run setup.sh once"; exit 1; }
-  install -m 755 ~/rgb-matrix/cube/ledcube /opt/ledcube/ledcube.new
-  mv /opt/ledcube/ledcube.new /opt/ledcube/ledcube
-  install -m 644 ~/rgb-matrix/cube/ledcube.conf* /opt/ledcube/
-  sudo -n /usr/bin/systemctl restart ledcube
-  sleep 2; systemctl is-active ledcube; journalctl -u ledcube -n 3 --no-pager -o cat | cut -c1-200'
+ssh "$PI" 'bash ~/rgb-matrix/cube/install.sh'
