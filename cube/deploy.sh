@@ -3,7 +3,7 @@
 # Run from WSL:   bash cube/deploy.sh            (code + config)
 #                 bash cube/deploy.sh --conf     (config only, applied live, no restart)
 set -e
-PI=${LEDCUBE_PI:-user@192.168.50.66}
+PI=${LEDCUBE_PI:?set LEDCUBE_PI=user@pi-address, e.g. in ~/.bashrc}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 if [ "$1" = "--conf" ]; then
