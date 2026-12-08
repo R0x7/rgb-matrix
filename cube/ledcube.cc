@@ -2423,7 +2423,9 @@ int main(int argc, char **argv) {
       if (night) b = std::min(b, (int)cfgd("night_brightness", 10));
     }
 
-    if (!on) {
+    // follow_pc: go dark once the PC sender has been silent a while (PC off, asleep or logged out)
+    bool pc_gone = cfgd("follow_pc", 0) != 0 && now_seconds() - G.stats.stamp > 10;
+    if (!on || pc_gone) {
       canvas->Clear();
       canvas = matrix->SwapOnVSync(canvas);
       usleep(200 * 1000);
