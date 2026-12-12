@@ -83,7 +83,8 @@ Everything is in `cube/ledcube.conf`: brightness, night dimming, playlist and ti
 and `latitude` / `longitude` for the weather (from open-meteo.com; blank = no weather), and `pihole_url` (Pi-hole v6). Keys in an optional
 `cube/ledcube.conf.local` override it; that file is not in git, so the Pi-hole password goes there.
 `follow_pc = 1` blanks the cube about 10 s after the PC sender goes quiet (PC shut down, asleep or
-logged out) and lights it again when the PC is back.
+logged out), or once the PC has had no keyboard / mouse input for `idle_minutes` (a video or game
+that keeps the screen on counts as not idle). It fades back in over `wake_seconds` when you return.
 
 ## Preview without the panels
 

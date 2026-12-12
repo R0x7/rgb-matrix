@@ -246,6 +246,7 @@ static void seg7(Frame &fr, int f, int x, int y, int w, int h, int t, int d, RGB
 
 struct Stats {
   float cpu = 0, ram = 0, gpu = 0, gput = 0, vram = 0, down = 0, up = 0;
+  float idle = 0;  // seconds since the PC last saw keyboard/mouse input
   std::vector<float> cores;
   float cpu_hist[N] = {0}, gpu_hist[N] = {0};
   double stamp = -1e9;
@@ -1986,6 +1987,7 @@ static void handle_stats(const char *s) {
     else if (!strcmp(key, "vram")) st.vram = v;
     else if (!strcmp(key, "down")) st.down = v;
     else if (!strcmp(key, "up")) st.up = v;
+    else if (!strcmp(key, "idle")) st.idle = v;
     else if (!strcmp(key, "cores")) {
       st.cores.clear();
       for (char *tok = strtok(val, ","); tok && st.cores.size() < 64; tok = strtok(NULL, ","))
@@ -2324,6 +2326,7 @@ int main(int argc, char **argv) {
   Scene *cur = NULL, *prev = NULL;
   double t0 = now_seconds(), scene_start = 0, fade_start = -10, last = 0, fps = 0;
   double music_until = -1;
+  float wake = 0;  // 0 = asleep (dark) .. 1 = fully lit
   const double FADE = 1.0;
 
   auto switch_to = [&](Scene *s, double t) {
@@ -2423,9 +2426,14 @@ int main(int argc, char **argv) {
       if (night) b = std::min(b, (int)cfgd("night_brightness", 10));
     }
 
-    // follow_pc: go dark once the PC sender has been silent a while (PC off, asleep or logged out)
-    bool pc_gone = cfgd("follow_pc", 0) != 0 && now_seconds() - G.stats.stamp > 10;
-    if (!on || pc_gone) {
+    // follow_pc: sleep once the PC sender has been silent a while (PC off, asleep or logged out)
+    // or reports no input for idle_minutes; fade out, and back in slowly when the PC returns
+    double idle_min = cfgd("idle_minutes", 10);
+    bool pc_gone = cfgd("follow_pc", 0) != 0 &&
+                   (now_seconds() - G.stats.stamp > 10 || (idle_min > 0 && G.stats.idle > idle_min * 60));
+    if (on && !pc_gone) wake = std::min(1.0f, wake + dt / (float)std::max(0.1, cfgd("wake_seconds", 6)));
+    else wake = std::max(0.0f, wake - dt / 2);
+    if (wake <= 0) {
       canvas->Clear();
       canvas = matrix->SwapOnVSync(canvas);
       usleep(200 * 1000);
@@ -2440,7 +2448,7 @@ int main(int argc, char **argv) {
 
     canvas->SetBrightness(b);
     bool raw = cur->raw() && !fading;
-    int m = fading ? (int)(mix * 256) : 256;
+    int m = fading ? (int)(mix * 256) : 256, w = (int)(wake * 256);
     for (int f = 0; f < 3; f++)
       for (int j = 0; j < N; j++)
         for (int i = 0; i < N; i++) {
@@ -2451,6 +2459,9 @@ int main(int argc, char **argv) {
             c.g = (c.g * m + p.g * (256 - m)) >> 8;
             c.b = (c.b * m + p.b * (256 - m)) >> 8;
           }
+          c.r = c.r * w >> 8;
+          c.g = c.g * w >> 8;
+          c.b = c.b * w >> 8;
           if (raw) canvas->SetPixel(f * N + i, j, c.r, c.g, c.b);
           else canvas->SetPixel(map_x[f][j][i], map_y[f][j][i], c.r, c.g, c.b);
         }

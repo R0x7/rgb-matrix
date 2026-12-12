@@ -80,6 +80,23 @@ static class CubeSender {
     }
     [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct LASTINPUTINFO { public uint cbSize, dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+    [DllImport("powrprof.dll")]
+    static extern uint CallNtPowerInformation(int level, IntPtr inBuf, uint inLen, out uint outBuf, uint outLen);
+
+    // Seconds since the last keyboard / mouse input; 0 while something (a video, a game)
+    // is keeping the display on. The cube sleeps on this (idle_minutes in ledcube.conf).
+    static uint IdleSeconds() {
+        uint es;
+        if (CallNtPowerInformation(16 /*SystemExecutionState*/, IntPtr.Zero, 0, out es, 4) == 0 &&
+            (es & 2 /*ES_DISPLAY_REQUIRED*/) != 0) return 0;
+        LASTINPUTINFO li = new LASTINPUTINFO();
+        li.cbSize = 8;
+        return GetLastInputInfo(ref li) ? ((uint)Environment.TickCount - li.dwTime) / 1000 : 0;
+    }
+
     static void Send(byte[] data) {
         try { udp.Send(data, data.Length, pi); } catch (SocketException) { }
     }
@@ -149,6 +166,7 @@ static class CubeSender {
                 foreach (PerformanceCounter c in rx) down += c.NextValue();
                 foreach (PerformanceCounter c in tx) up += c.NextValue();
                 sb.AppendFormat(inv, " down={0:0.0} up={1:0.0}", down * 8e-6, up * 8e-6);  // Mbit/s
+                sb.AppendFormat(inv, " idle={0}", IdleSeconds());
                 sb.Append(" cores=");
                 for (int i = 0; i < ncores; i++)
                     sb.AppendFormat(inv, i == 0 ? "{0:0}" : ",{0:0}", cores[i].NextValue());
